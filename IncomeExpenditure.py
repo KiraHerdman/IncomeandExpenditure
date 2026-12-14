@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.01b"
+APP_VERSION = "1.02a"
 COPYRIGHT_YEAR = 2026
 APP_SLUG = "income-expenditure-tracker"
 
@@ -57,6 +57,18 @@ def get_data_db_path(filename: str = "finance_tracker.db") -> str:
 
     data_dir.mkdir(parents=True, exist_ok=True)
     return str(data_dir / filename)
+
+
+def format_file_size(num_bytes: int) -> str:
+    """Format a byte count into a human-readable size string."""
+    size = float(max(0, num_bytes))
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            if unit == "bytes":
+                return f"{int(size):,} {unit}"
+            return f"{size:.2f} {unit} ({num_bytes:,} bytes)"
+        size /= 1024.0
+    return f"{num_bytes:,} bytes"
 
 
 def _create_temp_print_file(suffix: str) -> str:
@@ -713,6 +725,19 @@ class FinanceDatabase:
                 (key, str(value)),
             )
 
+    def get_database_info(self) -> tuple[str, int]:
+        """Return (absolute_path, total_size_in_bytes) for the active SQLite database."""
+        self.conn.commit()
+        abs_path = os.path.abspath(self.db_name)
+        total_bytes = 0
+        for candidate in (abs_path, f"{abs_path}-wal", f"{abs_path}-journal"):
+            try:
+                if os.path.exists(candidate):
+                    total_bytes += os.path.getsize(candidate)
+            except OSError:
+                continue
+        return abs_path, total_bytes
+
     def rewrite_dates_format(self, old_fmt: str, new_fmt: str) -> None:
         """Reformat stored transaction dates from old_fmt to new_fmt when currency changes."""
         if old_fmt == new_fmt:
@@ -1043,8 +1068,15 @@ class _BaseModalDialog(tk.Toplevel):
         self.title(title)
         self.resizable(False, False)
         self.transient(parent)
-        self.grab_set()
         self.bind("<Escape>", lambda _e: self._on_cancel())
+
+        try:
+            if parent.winfo_viewable():
+                self.wait_visibility()
+            if self.winfo_exists() and self.winfo_viewable():
+                self.grab_set()
+        except tk.TclError:
+            pass
 
     def _on_cancel(self) -> None:
         """Close the dialog cleanly."""
@@ -1052,7 +1084,7 @@ class _BaseModalDialog(tk.Toplevel):
 
 
 class PreferencesDialog(_BaseModalDialog):
-    """Modal dialog for currency, persistent view mode, and database backup/restore."""
+    """Modal dialog for currency, permanent default view mode, and database backup/restore."""
 
     CURRENCY_DESCRIPTIONS: dict[str, str] = {
         "GBP": "British Pound (£)",
@@ -1072,7 +1104,7 @@ class PreferencesDialog(_BaseModalDialog):
         )
         self.currency_var = tk.StringVar(value=initial_curr)
         self.view_var = tk.StringVar(
-            value=normalize_view_mode(self.app.view_mode_var.get())
+            value=normalize_view_mode(self.app.default_view_mode)
         )
         self.currency_note_var = tk.StringVar()
         self.currency_var.trace_add("write", self._update_currency_note)
@@ -1088,7 +1120,7 @@ class PreferencesDialog(_BaseModalDialog):
         ).pack(anchor=tk.W)
         ttk.Label(
             outer,
-            text="Configure display currency, default view, and database backups.",
+            text="Configure display currency, permanent startup default view, and database backups.",
             foreground="#555555",
         ).pack(anchor=tk.W, pady=(2, 12))
 
@@ -1132,6 +1164,13 @@ class PreferencesDialog(_BaseModalDialog):
                 variable=self.view_var,
                 value=mode,
             ).pack(side=tk.LEFT, padx=(0, 14 if idx < len(VIEW_MODES) - 1 else 0))
+
+        ttk.Label(
+            display_box,
+            text="Persists across restarts (changes under View menu apply only to the current session).",
+            foreground="#666666",
+            font=("TkDefaultFont", 8),
+        ).grid(row=3, column=1, sticky=tk.W, padx=(10, 0), pady=(4, 0))
 
         db_box = ttk.LabelFrame(outer, text="Database Backup & Restore", padding=12)
         db_box.pack(fill=tk.X, pady=(0, 12))
@@ -1190,10 +1229,10 @@ class PreferencesDialog(_BaseModalDialog):
         )
         self.currency_var.set(restored_curr)
         self._currency_display_var.set(f"{restored_curr} ({CURRENCIES[restored_curr]})")
-        self.view_var.set(normalize_view_mode(self.app.view_mode_var.get()))
+        self.view_var.set(normalize_view_mode(self.app.default_view_mode))
 
     def _on_save(self) -> None:
-        """Persist currency and view preferences and apply them to the application."""
+        """Persist currency and permanent default view preferences and apply them."""
         selected_currency = (
             self.currency_var.get()
             if self.currency_var.get() in CURRENCIES
@@ -2404,15 +2443,14 @@ class HelpDialog(tk.Toplevel):
   • Help Contents, About (F1)
 
 2. VIEWS & FINANCIAL SUMMARY
-- Monthly (Default): Shows transactions and summary totals for the active month (mm/yyyy).
-- Yearly: Shows transactions and summary totals for the active calendar year (yyyy).
-- All: Shows all stored transactions regardless of date.
+- Default View (Preferences): Permanently sets which view opens on startup (Monthly by default).
+- View > Timeframe: Temporarily switches between Monthly, Yearly, and All for the current session only.
 - Negative net balances are highlighted in red (formatted with a leading minus sign, e.g. -£12.34).
 
 3. ADDING, EDITING & DELETING TRANSACTIONS
 - Add Transaction (Ctrl+N): Enter date in the active currency's format, type, category, amount, and description (up to 200 characters).
-- Edit Selected (Ctrl+Return): Edit full transaction details.
-- Double-Click Amount: Update an amount directly in the table; press Enter to save or Esc to cancel.
+- Edit Selected (Ctrl+Return) or Double-Click Row: Edit full transaction details.
+- Double-Click Amount (or press F2): Update an amount directly in the table; press Enter to save or Esc to cancel.
 - Currency symbols (£, $, A$, ¥) and commas are automatically stripped when entering amounts or importing CSV rows.
 - Delete Selected (Delete) / Clear All (Ctrl+Shift+Delete): Remove selected or all records.
 
@@ -2428,8 +2466,9 @@ class HelpDialog(tk.Toplevel):
 - Print View Report (Ctrl+P): Print a formatted summary and transaction listing for the active view.
 - Import / Export CSV (Ctrl+I / Ctrl+E): Import or export transactions using the active currency's date format.
 
-6. STATUS BAR
+6. STATUS BAR & ABOUT
 - Shows the active view, selected currency, and active date format at the bottom-left, and total records in the database at the bottom-right.
+- Help > About (F1) displays the application version, copyright, and active SQLite database path and file size.
 """
 
     def __init__(self, parent: tk.Tk):
@@ -2515,8 +2554,14 @@ class FinanceApp(tk.Tk):
             saved_currency
         )
 
-        saved_view = normalize_view_mode(self.db.get_preference("view_mode", "Monthly"))
-        self.view_mode_var = tk.StringVar(value=saved_view)
+        # Permanent startup default view (configured in Preferences).
+        legacy_or_default = self.db.get_preference(
+            "default_view_mode",
+            self.db.get_preference("view_mode", "Monthly"),
+        )
+        self.default_view_mode = normalize_view_mode(legacy_or_default)
+        # Active session view (changed temporarily via the View menu).
+        self.view_mode_var = tk.StringVar(value=self.default_view_mode)
 
         self.filter_var = tk.StringVar(value="All")
         self.start_date_var = tk.StringVar()
@@ -2529,7 +2574,7 @@ class FinanceApp(tk.Tk):
         self.income_var = tk.StringVar(value=format_currency(0.0, saved_currency))
         self.expense_var = tk.StringVar(value=format_currency(0.0, saved_currency))
         self.balance_var = tk.StringVar(value=format_currency(0.0, saved_currency))
-        self.status_view_var = tk.StringVar(value=f"View: {saved_view}")
+        self.status_view_var = tk.StringVar(value=f"View: {self.default_view_mode}")
         self.status_records_var = tk.StringVar(value="Total Records: 0")
 
         self._build_menu()
@@ -2695,10 +2740,10 @@ class FinanceApp(tk.Tk):
         PreferencesDialog(self)
 
     def apply_preferences(self, currency: str, view_mode: str) -> None:
-        """Persist currency and view preferences, updating date format and view."""
+        """Persist currency and permanent default view preferences, updating active state."""
         self._destroy_inline_editor()
         new_currency = currency if currency in CURRENCIES else DEFAULT_CURRENCY
-        new_view = normalize_view_mode(view_mode)
+        new_default_view = normalize_view_mode(view_mode)
 
         old_fmt = self._date_fmt
         new_fmt, new_label = get_date_format_for_currency(new_currency)
@@ -2715,17 +2760,17 @@ class FinanceApp(tk.Tk):
         self._date_fmt = new_fmt
         self._date_fmt_label = new_label
         self.currency_var.set(new_currency)
-        self.view_mode_var.set(new_view)
+        self.default_view_mode = new_default_view
+        self.view_mode_var.set(new_default_view)
 
         self.db.set_preference("currency", new_currency)
-        self.db.set_preference("view_mode", new_view)
+        self.db.set_preference("default_view_mode", new_default_view)
         self.refresh_data()
 
     def _on_view_mode_changed(self) -> None:
-        """Persist view mode selection and refresh active view."""
+        """Temporarily switch active view mode for this session without altering saved default."""
         normalized = normalize_view_mode(self.view_mode_var.get())
         self.view_mode_var.set(normalized)
-        self.db.set_preference("view_mode", normalized)
         self.refresh_data()
 
     def backup_database(self) -> None:
@@ -2794,10 +2839,14 @@ class FinanceApp(tk.Tk):
                 restored_currency
             )
 
-            restored_view = normalize_view_mode(
-                self.db.get_preference("view_mode", self.view_mode_var.get())
+            restored_default_view = normalize_view_mode(
+                self.db.get_preference(
+                    "default_view_mode",
+                    self.db.get_preference("view_mode", self.default_view_mode),
+                )
             )
-            self.view_mode_var.set(restored_view)
+            self.default_view_mode = restored_default_view
+            self.view_mode_var.set(restored_default_view)
 
             self._sort_col = None
             self._sort_desc = False
@@ -2867,10 +2916,9 @@ class FinanceApp(tk.Tk):
         self.bind_all("<F1>", lambda _e: (self.show_about(), "break"))
 
     def _set_view_mode(self, mode: str) -> str:
-        """Switch active view mode (Monthly, Yearly, All), persist it, and refresh."""
+        """Temporarily switch active view mode (Monthly, Yearly, All) for this session."""
         normalized = normalize_view_mode(mode)
         self.view_mode_var.set(normalized)
-        self.db.set_preference("view_mode", normalized)
         self.refresh_data()
         return "break"
 
@@ -2931,7 +2979,9 @@ class FinanceApp(tk.Tk):
         self.tree.column("amount", width=125, anchor=tk.E)
         self.tree.column("description", width=560, anchor=tk.W)
 
-        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Double-Button-1>", self._on_tree_double_click)
+        self.tree.bind("<Return>", self._on_tree_return)
+        self.tree.bind("<KP_Enter>", self._on_tree_return)
 
         scrollbar = ttk.Scrollbar(
             table_frame, orient=tk.VERTICAL, command=self.tree.yview
@@ -3114,27 +3164,48 @@ class FinanceApp(tk.Tk):
             self._inline_editor.destroy()
             self._inline_editor = None
 
-    def _on_tree_double_click(self, event: tk.Event) -> None:
+    def _on_tree_return(self, _event: tk.Event) -> str:
+        """Open the edit dialog when pressing Return/Enter on a focused table row."""
+        if self.tree.selection():
+            self.edit_selected_transaction()
+        return "break"
+
+    def _on_tree_double_click(self, event: tk.Event) -> str | None:
         """Start inline editing on the Amount column or open the edit dialog for other cells."""
         self._destroy_inline_editor()
 
+        # Ignore double-clicks on column headers or borders.
         region = self.tree.identify("region", event.x, event.y)
-        if region != "cell":
-            return
+        if region in ("heading", "separator"):
+            return None
 
         row_id = self.tree.identify_row(event.y)
-        col_id = self.tree.identify_column(event.x)
-        if not row_id or not col_id:
-            return
+        if not row_id:
+            # Fallback to current selection/focus if coordinates sit on row padding.
+            selected = self.tree.selection()
+            row_id = selected[0] if selected else self.tree.focus()
+        if not row_id or not self.tree.exists(row_id):
+            return None
 
+        self.tree.focus(row_id)
         self.tree.selection_set(row_id)
-        col_index = int(col_id.replace("#", "")) - 1
-        col_name = self.COLUMNS[col_index]
+
+        col_id = self.tree.identify_column(event.x)
+        col_name = ""
+        if col_id and col_id.startswith("#"):
+            try:
+                col_index = int(col_id[1:]) - 1
+                if 0 <= col_index < len(self.COLUMNS):
+                    col_name = self.COLUMNS[col_index]
+            except ValueError:
+                col_name = ""
 
         if col_name == "amount":
-            self._start_inline_amount_edit(row_id, col_id)
+            self.after_idle(lambda: self._start_inline_amount_edit(row_id, col_id))
         else:
-            self.edit_selected_transaction()
+            self.after_idle(self.edit_selected_transaction)
+        # Prevent ttk.Treeview's default class <Double-1> binding from interfering on Windows/Linux.
+        return "break"
 
     def edit_selected_amount_inline(self) -> None:
         """Begin inline editing of the Amount cell for the selected row."""
@@ -3573,13 +3644,44 @@ class FinanceApp(tk.Tk):
         HelpDialog(self)
 
     def show_about(self) -> None:
-        """Display the About dialog with version and copyright information."""
-        messagebox.showinfo(
-            "About",
-            "Income & Expenditure Tracker\n"
-            f"Version {APP_VERSION}\n"
-            f"Copyright © {COPYRIGHT_YEAR} Kira Herdman",
-        )
+        """Display the About dialog with version, copyright, and smaller database info."""
+        db_path, db_size_bytes = self.db.get_database_info()
+
+        about_win = tk.Toplevel(self)
+        about_win.title("About")
+        about_win.resizable(False, False)
+        about_win.transient(self)
+        about_win.bind("<Escape>", lambda _e: about_win.destroy())
+
+        frame = ttk.Frame(about_win, padding=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            frame,
+            text=f"Income & Expenditure Tracker\nVersion {APP_VERSION}\n\nCopyright © {COPYRIGHT_YEAR} Kira Herdman",
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 12))
+
+        ttk.Label(
+            frame,
+            text=f"Database Location:\n{db_path}\n\nDatabase Size: {format_file_size(db_size_bytes)}",
+            font=("TkDefaultFont", 8),
+            foreground="#444444",
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 14))
+
+        ttk.Button(frame, text="OK", command=about_win.destroy).pack(anchor=tk.E)
+
+        about_win.bind("<Return>", lambda _e: about_win.destroy())
+        about_win.focus_set()
+        if self.winfo_viewable():
+            about_win.wait_visibility()
+        if about_win.winfo_exists() and about_win.winfo_viewable():
+            try:
+                about_win.grab_set()
+            except tk.TclError:
+                pass
+        about_win.wait_window(about_win)
 
     def on_close(self) -> None:
         """Clean up dialogs, close the SQLite database, and exit the application."""
