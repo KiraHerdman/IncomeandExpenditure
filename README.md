@@ -5,7 +5,7 @@ This is a simple budget planner that is made in Python and uses an SQL-Lite back
 ## Features
 
 - Add, Delete or Edit transactions.
-- Can use omultiple currencies (USD, GBP, AUD and JPY).
+- Can use multiple currencies (USD, GBP, AUD and JPY).
 - Can produce reports, export them to CSV, PDF and print them.
 - Can also do reports based on Charts (Pie, Line and Bar).
 - The ability to add, delete and edit categories.
