@@ -11,14 +11,28 @@ import tempfile
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.02a"
+APP_VERSION = "1.1"
 COPYRIGHT_YEAR = 2026
+
 APP_SLUG = "income-expenditure-tracker"
+icon_path = "/home/kira/packaging/icon.png"
 
 # Maximum character length permitted for transaction descriptions.
 MAX_DESC_LEN = 200
+
+DEFAULT_CATEGORIES: list[str] = [
+    "General",
+    "Salary",
+    "Freelance",
+    "Housing",
+    "Food & Groceries",
+    "Utilities",
+    "Transport",
+    "Entertainment",
+    "Healthcare",
+]
 
 # Supported display currencies and their symbols.
 CURRENCIES: dict[str, str] = {
@@ -673,7 +687,7 @@ def print_text_report(parent: tk.Misc, title: str, content: str) -> None:
 
 
 class FinanceDatabase:
-    """SQLite persistence layer managing transactions, preferences, and reporting queries."""
+    """SQLite persistence layer managing transactions, categories, preferences, and reports."""
 
     def __init__(self, db_name: str = "finance_tracker.db"):
         self.db_name = db_name
@@ -681,7 +695,7 @@ class FinanceDatabase:
         self.create_table()
 
     def create_table(self) -> None:
-        """Create the transactions and preferences tables if they do not already exist."""
+        """Create tables if needed and ensure default & existing categories are present."""
         with self.conn:
             self.conn.execute(
                 """
@@ -697,12 +711,152 @@ class FinanceDatabase:
             )
             self.conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                )
+                """
+            )
+            self.conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS preferences (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 )
                 """
             )
+
+        self._ensure_categories_populated()
+
+    def _ensure_categories_populated(self) -> None:
+        """Seed default categories and register any categories already used in transactions."""
+        existing_rows = self.conn.execute("SELECT name FROM categories").fetchall()
+        existing_lower = {str(r[0]).strip().lower() for r in existing_rows if r[0]}
+
+        candidates: list[str] = list(DEFAULT_CATEGORIES)
+        tx_cats = self.conn.execute(
+            "SELECT DISTINCT category FROM transactions WHERE TRIM(category) != ''"
+        ).fetchall()
+        for (cat,) in tx_cats:
+            candidates.append(str(cat).strip())
+
+        to_insert: list[tuple[str]] = []
+        for cat in candidates:
+            cleaned = cat.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in existing_lower:
+                existing_lower.add(key)
+                to_insert.append((cleaned,))
+
+        if to_insert:
+            with self.conn:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO categories (name) VALUES (?)",
+                    to_insert,
+                )
+
+    def fetch_categories(self) -> list[str]:
+        """Return all managed categories sorted case-insensitively."""
+        self._ensure_categories_populated()
+        cursor = self.conn.execute(
+            "SELECT name FROM categories ORDER BY name COLLATE NOCASE ASC"
+        )
+        return [str(row[0]) for row in cursor.fetchall() if row and str(row[0]).strip()]
+
+    def add_category(self, name: str) -> str:
+        """Add a new category; raise ValueError if blank or already existing."""
+        cleaned = " ".join(str(name or "").strip().split())
+        if not cleaned:
+            raise ValueError("Category name cannot be empty.")
+
+        self._ensure_categories_populated()
+        row = self.conn.execute(
+            "SELECT name FROM categories WHERE LOWER(TRIM(name)) = LOWER(?)",
+            (cleaned,),
+        ).fetchone()
+        if row is not None:
+            raise ValueError(f"Category '{row[0]}' already exists.")
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO categories (name) VALUES (?)",
+                (cleaned,),
+            )
+        return cleaned
+
+    def rename_category(self, old_name: str, new_name: str) -> str:
+        """Rename a category and update matching transactions; raise ValueError on conflict."""
+        old_clean = str(old_name or "").strip()
+        new_clean = " ".join(str(new_name or "").strip().split())
+        if not old_clean:
+            raise ValueError("Please select a category to edit.")
+        if not new_clean:
+            raise ValueError("New category name cannot be empty.")
+
+        self._ensure_categories_populated()
+        current_row = self.conn.execute(
+            "SELECT id, name FROM categories WHERE LOWER(TRIM(name)) = LOWER(?)",
+            (old_clean,),
+        ).fetchone()
+        if current_row is None:
+            raise ValueError(f"Category '{old_clean}' was not found.")
+
+        cat_id, actual_old = int(current_row[0]), str(current_row[1])
+        if actual_old == new_clean:
+            return new_clean
+
+        conflict_row = self.conn.execute(
+            "SELECT id, name FROM categories WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ?",
+            (new_clean, cat_id),
+        ).fetchone()
+        if conflict_row is not None:
+            raise ValueError(f"Category '{conflict_row[1]}' already exists.")
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE categories SET name = ? WHERE id = ?",
+                (new_clean, cat_id),
+            )
+            self.conn.execute(
+                "UPDATE transactions SET category = ? WHERE LOWER(TRIM(category)) = LOWER(?)",
+                (new_clean, actual_old),
+            )
+        return new_clean
+
+    def count_category_usage(self, category_name: str) -> int:
+        """Return how many transactions currently use category_name."""
+        cleaned = str(category_name or "").strip()
+        if not cleaned:
+            return 0
+        cursor = self.conn.execute(
+            "SELECT COUNT(*) FROM transactions WHERE LOWER(TRIM(category)) = LOWER(?)",
+            (cleaned,),
+        )
+        row = cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    def delete_category(self, category_name: str) -> int:
+        """Delete category_name only if unused; raise ValueError with usage count if in use."""
+        cleaned = str(category_name or "").strip()
+        if not cleaned:
+            raise ValueError("Please select a category to delete.")
+
+        usage_count = self.count_category_usage(cleaned)
+        if usage_count > 0:
+            noun = "transaction" if usage_count == 1 else "transactions"
+            raise ValueError(
+                f"Cannot delete category '{cleaned}' because it is currently used by "
+                f"{usage_count} {noun}.\n\nReassign or delete those transactions first."
+            )
+
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM categories WHERE LOWER(TRIM(name)) = LOWER(?)",
+                (cleaned,),
+            )
+        return 0
 
     def get_preference(self, key: str, default: str = "") -> str:
         """Fetch a persisted preference value by key, returning default if absent."""
@@ -807,14 +961,23 @@ class FinanceDatabase:
         description: str = "",
     ) -> None:
         """Insert a new transaction record with description truncated to MAX_DESC_LEN."""
+        clean_cat = " ".join(str(category or "General").strip().split()) or "General"
         clean_desc = description[:MAX_DESC_LEN]
         with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO categories (name)
+                VALUES (?)
+                ON CONFLICT(name) DO NOTHING
+                """,
+                (clean_cat,),
+            )
             self.conn.execute(
                 """
                 INSERT INTO transactions (date, type, category, amount, description)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (date_str, tx_type, category, amount, clean_desc),
+                (date_str, tx_type, clean_cat, amount, clean_desc),
             )
 
     def update_transaction(
@@ -827,15 +990,24 @@ class FinanceDatabase:
         description: str = "",
     ) -> None:
         """Update all editable fields of an existing transaction by ID."""
+        clean_cat = " ".join(str(category or "General").strip().split()) or "General"
         clean_desc = description[:MAX_DESC_LEN]
         with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO categories (name)
+                VALUES (?)
+                ON CONFLICT(name) DO NOTHING
+                """,
+                (clean_cat,),
+            )
             self.conn.execute(
                 """
                 UPDATE transactions
                 SET date = ?, type = ?, category = ?, amount = ?, description = ?
                 WHERE id = ?
                 """,
-                (date_str, tx_type, category, amount, clean_desc, tx_id),
+                (date_str, tx_type, clean_cat, amount, clean_desc, tx_id),
             )
 
     def update_amount(self, tx_id: int, amount: float) -> None:
@@ -912,11 +1084,21 @@ class FinanceDatabase:
         return True
 
     def fetch_distinct_categories(self) -> list[str]:
-        """Return sorted distinct non-empty categories present in the database."""
+        """Return sorted distinct non-empty categories from managed categories & transactions."""
+        managed = self.fetch_categories()
         cursor = self.conn.execute(
-            "SELECT DISTINCT category FROM transactions ORDER BY category ASC"
+            "SELECT DISTINCT category FROM transactions ORDER BY category COLLATE NOCASE ASC"
         )
-        return [row[0] for row in cursor.fetchall() if row[0]]
+        tx_cats = [str(row[0]) for row in cursor.fetchall() if row and str(row[0]).strip()]
+        seen: set[str] = set()
+        combined: list[str] = []
+        for cat in managed + tx_cats:
+            key = cat.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                combined.append(cat.strip())
+        combined.sort(key=lambda c: c.lower())
+        return combined
 
     def fetch_transactions(
         self,
@@ -1081,6 +1263,301 @@ class _BaseModalDialog(tk.Toplevel):
     def _on_cancel(self) -> None:
         """Close the dialog cleanly."""
         self.destroy()
+
+
+class CategorySelectDialog(_BaseModalDialog):
+    """Modal dialog displaying existing categories in a selectable list."""
+
+    def __init__(
+        self,
+        parent: "FinanceApp",
+        title: str,
+        prompt: str,
+        action_label: str,
+        categories: list[str],
+        initial_category: str | None = None,
+    ):
+        super().__init__(parent, title)
+        self.app = parent
+        self.selected_category: str | None = None
+        self.usage_var = tk.StringVar(value="")
+
+        outer = ttk.Frame(self, padding=16)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            outer,
+            text=prompt,
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        list_frame = ttk.Frame(outer)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.listbox = tk.Listbox(
+            list_frame,
+            height=11,
+            width=34,
+            exportselection=False,
+        )
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient=tk.VERTICAL, command=self.listbox.yview
+        )
+        self.listbox.configure(yscrollcommand=scrollbar.set)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        self.listbox.bind("<Double-Button-1>", lambda _e: self._on_confirm())
+
+        ttk.Label(
+            outer,
+            textvariable=self.usage_var,
+            foreground="#666666",
+            font=("TkDefaultFont", 8),
+        ).pack(anchor=tk.W, pady=(6, 10))
+
+        ttk.Separator(outer, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(0, 10))
+
+        btn_frame = ttk.Frame(outer)
+        btn_frame.pack(fill=tk.X)
+        ttk.Button(btn_frame, text="Cancel", command=self._on_cancel).pack(
+            side=tk.RIGHT, padx=(8, 0)
+        )
+        ttk.Button(btn_frame, text=action_label, command=self._on_confirm).pack(
+            side=tk.RIGHT
+        )
+
+        target_idx = 0
+        for idx, cat in enumerate(categories):
+            self.listbox.insert(tk.END, cat)
+            if initial_category and cat.lower() == initial_category.strip().lower():
+                target_idx = idx
+
+        if categories:
+            self.listbox.selection_set(target_idx)
+            self.listbox.see(target_idx)
+            self._on_select()
+
+        self.bind("<Return>", lambda _e: self._on_confirm())
+        self.listbox.focus_set()
+        self.wait_window(self)
+
+    def _current_item(self) -> str | None:
+        """Return the currently highlighted category string, if any."""
+        sel = self.listbox.curselection()
+        if not sel:
+            return None
+        return str(self.listbox.get(sel[0]))
+
+    def _on_select(self, _event=None) -> None:
+        """Update usage count label for the highlighted category."""
+        cat = self._current_item()
+        if not cat:
+            self.usage_var.set("")
+            return
+        count = self.app.db.count_category_usage(cat)
+        noun = "transaction" if count == 1 else "transactions"
+        self.usage_var.set(f"Used in {count} {noun}")
+
+    def _on_confirm(self) -> None:
+        """Store selected category and close dialog."""
+        cat = self._current_item()
+        if not cat:
+            messagebox.showwarning(
+                "No Selection", "Please select a category from the list.", parent=self
+            )
+            return
+        self.selected_category = cat
+        self.destroy()
+
+
+class CategoryManagerDialog(_BaseModalDialog):
+    """Modal dialog to add, edit/rename, and safely delete categories."""
+
+    def __init__(self, parent: "FinanceApp", initial_category: str | None = None):
+        super().__init__(parent, "Manage Categories")
+        self.app = parent
+        self.name_var = tk.StringVar()
+        self.usage_var = tk.StringVar(value="")
+
+        outer = ttk.Frame(self, padding=16)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            outer,
+            text="Category Manager",
+            font=("TkDefaultFont", 11, "bold"),
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            outer,
+            text="Add new categories, rename existing ones, or delete unused categories.",
+            foreground="#555555",
+        ).pack(anchor=tk.W, pady=(2, 10))
+
+        body = ttk.Frame(outer)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        list_frame = ttk.Frame(body)
+        list_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
+
+        self.listbox = tk.Listbox(
+            list_frame,
+            height=12,
+            width=28,
+            exportselection=False,
+        )
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient=tk.VERTICAL, command=self.listbox.yview
+        )
+        self.listbox.configure(yscrollcommand=scrollbar.set)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+
+        side_frame = ttk.Frame(body)
+        side_frame.pack(side=tk.RIGHT, fill=tk.Y)
+
+        ttk.Label(side_frame, text="Category Name:").pack(anchor=tk.W, pady=(0, 4))
+        name_entry = ttk.Entry(side_frame, textvariable=self.name_var, width=26)
+        name_entry.pack(anchor=tk.W, pady=(0, 6))
+
+        ttk.Label(
+            side_frame,
+            textvariable=self.usage_var,
+            foreground="#666666",
+            font=("TkDefaultFont", 8),
+        ).pack(anchor=tk.W, pady=(0, 12))
+
+        ttk.Button(
+            side_frame, text="Add New", command=self._on_add
+        ).pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(
+            side_frame, text="Save Rename", command=self._on_edit
+        ).pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(
+            side_frame, text="Delete Selected", command=self._on_delete
+        ).pack(fill=tk.X)
+
+        ttk.Separator(outer, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(12, 10))
+
+        footer = ttk.Frame(outer)
+        footer.pack(fill=tk.X)
+        ttk.Button(footer, text="Close", command=self._on_cancel).pack(side=tk.RIGHT)
+
+        self._reload_list(select_name=initial_category)
+        name_entry.focus_set()
+        self.wait_window(self)
+
+    def _selected_category(self) -> str | None:
+        """Return currently highlighted category name in the listbox, if any."""
+        sel = self.listbox.curselection()
+        if not sel:
+            return None
+        return str(self.listbox.get(sel[0]))
+
+    def _reload_list(self, select_name: str | None = None) -> None:
+        """Refresh category list and select select_name if present."""
+        categories = self.app.db.fetch_categories()
+        self.listbox.delete(0, tk.END)
+        target_idx = 0
+        for idx, cat in enumerate(categories):
+            self.listbox.insert(tk.END, cat)
+            if select_name and cat.lower() == select_name.strip().lower():
+                target_idx = idx
+
+        if categories:
+            self.listbox.selection_clear(0, tk.END)
+            self.listbox.selection_set(target_idx)
+            self.listbox.see(target_idx)
+            self._on_select()
+        else:
+            self.name_var.set("")
+            self.usage_var.set("No categories defined.")
+
+    def _on_select(self, _event=None) -> None:
+        """Populate entry and usage info when a category row is selected."""
+        cat = self._selected_category()
+        if not cat:
+            self.usage_var.set("")
+            return
+        self.name_var.set(cat)
+        count = self.app.db.count_category_usage(cat)
+        noun = "transaction" if count == 1 else "transactions"
+        self.usage_var.set(f"Used in {count} {noun}")
+
+    def _on_add(self) -> None:
+        """Add a new category from the input field."""
+        new_name = self.name_var.get().strip()
+        try:
+            saved = self.app.db.add_category(new_name)
+        except ValueError as exc:
+            messagebox.showwarning("Cannot Add Category", str(exc), parent=self)
+            return
+
+        self.app.refresh_data()
+        self._reload_list(select_name=saved)
+
+    def _on_edit(self) -> None:
+        """Rename the selected category to the text in the input field."""
+        selected = self._selected_category()
+        if not selected:
+            messagebox.showwarning(
+                "No Selection", "Please select a category to edit.", parent=self
+            )
+            return
+
+        new_name = self.name_var.get().strip()
+        try:
+            updated = self.app.db.rename_category(selected, new_name)
+        except ValueError as exc:
+            messagebox.showwarning("Cannot Edit Category", str(exc), parent=self)
+            return
+
+        if self.app.category_filter_var.get().lower() == selected.lower():
+            self.app.category_filter_var.set(updated)
+
+        self.app.refresh_data()
+        self._reload_list(select_name=updated)
+
+    def _on_delete(self) -> None:
+        """Delete the selected category only if no transactions reference it."""
+        selected = self._selected_category()
+        if not selected:
+            messagebox.showwarning(
+                "No Selection", "Please select a category to delete.", parent=self
+            )
+            return
+
+        usage = self.app.db.count_category_usage(selected)
+        if usage > 0:
+            noun = "transaction" if usage == 1 else "transactions"
+            messagebox.showerror(
+                "Category In Use",
+                f"Cannot delete category '{selected}' because it is used by "
+                f"{usage} {noun}.\n\nReassign or delete those transactions before deleting this category.",
+                parent=self,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Confirm Delete Category",
+            f"Delete unused category '{selected}'?",
+            parent=self,
+        ):
+            return
+
+        try:
+            self.app.db.delete_category(selected)
+        except ValueError as exc:
+            messagebox.showerror("Cannot Delete Category", str(exc), parent=self)
+            return
+
+        if self.app.category_filter_var.get().lower() == selected.lower():
+            self.app.category_filter_var.set("All")
+
+        self.app.refresh_data()
+        self._reload_list()
 
 
 class PreferencesDialog(_BaseModalDialog):
@@ -1268,7 +1745,7 @@ class TransactionDialog(_BaseModalDialog):
         if initial_data is None:
             date_val = datetime.now().strftime(self.date_fmt)
             type_val = "Expenditure"
-            cat_val = "General"
+            cat_val = categories[0] if categories else "General"
             amt_val = ""
             desc_val = ""
         else:
@@ -1368,7 +1845,7 @@ class TransactionDialog(_BaseModalDialog):
         """Validate form inputs and store normalized tuple on self.result."""
         date_str = self.date_var.get().strip()
         tx_type = self.type_var.get().strip()
-        category = self.category_var.get().strip() or "General"
+        category = " ".join(self.category_var.get().strip().split()) or "General"
         amount_raw = _strip_currency_symbols(self.amount_var.get())
         description = self.desc_var.get().strip()[:MAX_DESC_LEN]
 
@@ -2427,20 +2904,38 @@ class HelpDialog(tk.Toplevel):
 
 1. MENU BAR & SUBMENUS
 - File:
-  • CSV > Import CSV... (Ctrl+I) / Export CSV... (Ctrl+E)
-  • Reports > Export View Report to PDF... (Ctrl+Shift+P) / Print View Report... (Ctrl+P)
-  • Preferences... (opens the Preferences dialog box)
+  • CSV
+    > Import CSV (Ctrl+I)
+    > Export CSV (Ctrl+E)
+  • Reports
+    > Export View Report to PDF (Ctrl+Shift+P)
+    > Print View Report... (Ctrl+P)
+  • Preferences
   • Exit (Ctrl+Q)
 - Transactions:
-  • Add Transaction... (Ctrl+N), Edit Selected... (Ctrl+Return), Delete Selected (Delete)
+  • Add Transaction... (Ctrl+N)
+    > Edit Selected... (Ctrl+Return)
+    > Delete Selected (Delete)
   • Clear All Transactions (Ctrl+Shift+Del)
+- Categories:
+  • Manage Categories (Ctrl+Shift+C)
+    > Add Category
+    > Edit Category
+    > Delete Category
 - View:
-  • Timeframe > Monthly View (Ctrl+1), Yearly View (Ctrl+2), All View (Ctrl+3)
-  • Filter Transactions... (Ctrl+F), Reset Filters (Ctrl+R)
-  • Analysis > Monthly Summary... (Ctrl+M), Category Breakdown Chart... (Ctrl+B)
+  • Timeframe
+    > Monthly View (Ctrl+1)
+    > Yearly View (Ctrl+2)
+    > All View (Ctrl+3)
+  • Filter Transactions (Ctrl+F)
+  • Reset Filters (Ctrl+R)
+  • Analysis
+    > Monthly Summary (Ctrl+M)
+    > Category Breakdown Chart (Ctrl+B)
   • Refresh (F5)
 - Help:
-  • Help Contents, About (F1)
+  • Help Contents
+  • About (F1)
 
 2. VIEWS & FINANCIAL SUMMARY
 - Default View (Preferences): Permanently sets which view opens on startup (Monthly by default).
@@ -2454,21 +2949,22 @@ class HelpDialog(tk.Toplevel):
 - Currency symbols (£, $, A$, ¥) and commas are automatically stripped when entering amounts or importing CSV rows.
 - Delete Selected (Delete) / Clear All (Ctrl+Shift+Delete): Remove selected or all records.
 
-4. FILTERING, SORTING & CHARTS
+4. CATEGORY MANAGEMENT
+- Add, rename/edit, or delete categories via the Categories menu or Manage Categories... (Ctrl+Shift+C).
+- Edit Category... and Delete Category... open a selectable list of existing categories showing each category's transaction usage count (double-click or press Enter to confirm selection).
+- Deleting a category checks whether any transactions use it; categories in use cannot be deleted until their transactions are reassigned or removed.
+
+5. FILTERING, SORTING & CHARTS
 - Filter Transactions (Ctrl+F): Filter by type, category, start/end date, or search text in description/category.
 - Reset Filters (Ctrl+R): Clear active filters.
 - Column Sorting: Click any column header to sort ascending or descending.
 - Category Breakdown Chart (Ctrl+B): Switch between Bar, Pie, and Line charts for Expenditure or Income with hover tooltips, and use Export PDF or Print Chart.
 
-5. REPORTS, PRINTING, PDF & CSV
+6. REPORTS, PRINTING, PDF & CSV
 - Monthly Summary (Ctrl+M): View monthly totals in the active currency with a pinned Totals row, export CSV, export PDF, or print the report.
 - Export View Report to PDF (Ctrl+Shift+P): Save a formatted multi-page PDF report of the active view summary and transactions.
 - Print View Report (Ctrl+P): Print a formatted summary and transaction listing for the active view.
 - Import / Export CSV (Ctrl+I / Ctrl+E): Import or export transactions using the active currency's date format.
-
-6. STATUS BAR & ABOUT
-- Shows the active view, selected currency, and active date format at the bottom-left, and total records in the database at the bottom-right.
-- Help > About (F1) displays the application version, copyright, and active SQLite database path and file size.
 """
 
     def __init__(self, parent: tk.Tk):
@@ -2519,20 +3015,16 @@ class FinanceApp(tk.Tk):
         "description": "Description",
     }
 
-    CATEGORIES = [
-        "General",
-        "Salary",
-        "Freelance",
-        "Housing",
-        "Food & Groceries",
-        "Utilities",
-        "Transport",
-        "Entertainment",
-        "Healthcare",
-    ]
+    CATEGORIES = DEFAULT_CATEGORIES
 
     def __init__(self, db: FinanceDatabase):
         super().__init__()
+        if os.path.exists(icon_path):
+            try:
+                self.iconphoto(True, tk.PhotoImage(file=icon_path))
+            except tk.TclError:
+                pass
+
         self.db = db
         self.reference_dt = datetime.now()
         self.title(f"Income & Expenditure Tracker v{APP_VERSION}")
@@ -2663,6 +3155,27 @@ class FinanceApp(tk.Tk):
         )
         menubar.add_cascade(label="Transactions", menu=tx_menu)
 
+        cat_menu = tk.Menu(menubar, tearoff=0)
+        cat_menu.add_command(
+            label="Manage Categories...",
+            accelerator="Ctrl+Shift+C",
+            command=self.open_category_manager,
+        )
+        cat_menu.add_separator()
+        cat_menu.add_command(
+            label="Add Category...",
+            command=self.quick_add_category,
+        )
+        cat_menu.add_command(
+            label="Edit Category...",
+            command=self.quick_edit_category,
+        )
+        cat_menu.add_command(
+            label="Delete Category...",
+            command=self.quick_delete_category,
+        )
+        menubar.add_cascade(label="Categories", menu=cat_menu)
+
         view_menu = tk.Menu(menubar, tearoff=0)
         timeframe_menu = tk.Menu(view_menu, tearoff=0)
         timeframe_menu.add_radiobutton(
@@ -2733,6 +3246,131 @@ class FinanceApp(tk.Tk):
         menubar.add_cascade(label="Help", menu=help_menu)
 
         self.config(menu=menubar)
+
+    def _get_context_category(self) -> str | None:
+        """Return category from active category filter or selected transaction row."""
+        cat_filter = self.category_filter_var.get()
+        if cat_filter and cat_filter != "All":
+            return cat_filter
+
+        selected = self.tree.selection()
+        if selected:
+            vals = self.tree.item(selected[0], "values")
+            if len(vals) > 3 and str(vals[3]).strip():
+                return str(vals[3]).strip()
+
+        cats = self.db.fetch_categories()
+        return cats[0] if cats else None
+
+    def open_category_manager(self, initial_category: str | None = None) -> None:
+        """Open the Category Manager dialog."""
+        self._destroy_inline_editor()
+        CategoryManagerDialog(
+            self, initial_category=initial_category or self._get_context_category()
+        )
+
+    def quick_add_category(self) -> None:
+        """Prompt for and add a new category."""
+        self._destroy_inline_editor()
+        name = simpledialog.askstring(
+            "Add Category",
+            "Enter new category name:",
+            parent=self,
+        )
+        if name is None:
+            return
+        try:
+            self.db.add_category(name)
+            self.refresh_data()
+        except ValueError as exc:
+            messagebox.showwarning("Cannot Add Category", str(exc), parent=self)
+
+    def quick_edit_category(self) -> None:
+        """Select an existing category from a list, rename it, and update transactions."""
+        self._destroy_inline_editor()
+        categories = self.db.fetch_categories()
+        if not categories:
+            messagebox.showinfo(
+                "No Categories", "There are no categories to edit.", parent=self
+            )
+            return
+
+        selector = CategorySelectDialog(
+            self,
+            title="Edit Category",
+            prompt="Select a category to rename:",
+            action_label="Edit...",
+            categories=categories,
+            initial_category=self._get_context_category(),
+        )
+        matched = selector.selected_category
+        if not matched:
+            return
+
+        new_name = simpledialog.askstring(
+            "Rename Category",
+            f"Enter new name for '{matched}':",
+            initialvalue=matched,
+            parent=self,
+        )
+        if new_name is None:
+            return
+
+        try:
+            updated = self.db.rename_category(matched, new_name)
+            if self.category_filter_var.get().lower() == matched.lower():
+                self.category_filter_var.set(updated)
+            self.refresh_data()
+        except ValueError as exc:
+            messagebox.showwarning("Cannot Edit Category", str(exc), parent=self)
+
+    def quick_delete_category(self) -> None:
+        """Select an existing category from a list and delete it if unused."""
+        self._destroy_inline_editor()
+        categories = self.db.fetch_categories()
+        if not categories:
+            messagebox.showinfo(
+                "No Categories", "There are no categories to delete.", parent=self
+            )
+            return
+
+        selector = CategorySelectDialog(
+            self,
+            title="Delete Category",
+            prompt="Select a category to delete (only unused categories can be deleted):",
+            action_label="Delete",
+            categories=categories,
+            initial_category=self._get_context_category(),
+        )
+        matched = selector.selected_category
+        if not matched:
+            return
+
+        usage = self.db.count_category_usage(matched)
+        if usage > 0:
+            noun = "transaction" if usage == 1 else "transactions"
+            messagebox.showerror(
+                "Category In Use",
+                f"Cannot delete category '{matched}' because it is used by "
+                f"{usage} {noun}.\n\nReassign or delete those transactions first.",
+                parent=self,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Confirm Delete Category",
+            f"Delete unused category '{matched}'?",
+            parent=self,
+        ):
+            return
+
+        try:
+            self.db.delete_category(matched)
+            if self.category_filter_var.get().lower() == matched.lower():
+                self.category_filter_var.set("All")
+            self.refresh_data()
+        except ValueError as exc:
+            messagebox.showerror("Cannot Delete Category", str(exc), parent=self)
 
     def open_preferences_dialog(self) -> None:
         """Open the Preferences dialog box."""
@@ -2896,6 +3534,12 @@ class FinanceApp(tk.Tk):
         self.bind_all(
             "<Control-Shift-Delete>", lambda _e: (self.clear_all_data(), "break")
         )
+        self.bind_all(
+            "<Control-Shift-C>", lambda _e: (self.open_category_manager(), "break")
+        )
+        self.bind_all(
+            "<Control-Shift-c>", lambda _e: (self.open_category_manager(), "break")
+        )
 
         self.bind_all("<Control-Key-1>", lambda _e: self._set_view_mode("Monthly"))
         self.bind_all("<Control-Key-2>", lambda _e: self._set_view_mode("Yearly"))
@@ -3040,8 +3684,8 @@ class FinanceApp(tk.Tk):
             self.tree.move(item_id, "", index)
 
     def _merged_categories(self) -> list[str]:
-        """Combine preset categories with distinct categories stored in SQLite."""
-        return list(dict.fromkeys(self.CATEGORIES + self.db.fetch_distinct_categories()))
+        """Return all available categories from SQLite."""
+        return self.db.fetch_distinct_categories()
 
     def _get_validated_date_filters(
         self,
@@ -3174,14 +3818,12 @@ class FinanceApp(tk.Tk):
         """Start inline editing on the Amount column or open the edit dialog for other cells."""
         self._destroy_inline_editor()
 
-        # Ignore double-clicks on column headers or borders.
         region = self.tree.identify("region", event.x, event.y)
         if region in ("heading", "separator"):
             return None
 
         row_id = self.tree.identify_row(event.y)
         if not row_id:
-            # Fallback to current selection/focus if coordinates sit on row padding.
             selected = self.tree.selection()
             row_id = selected[0] if selected else self.tree.focus()
         if not row_id or not self.tree.exists(row_id):
@@ -3204,7 +3846,6 @@ class FinanceApp(tk.Tk):
             self.after_idle(lambda: self._start_inline_amount_edit(row_id, col_id))
         else:
             self.after_idle(self.edit_selected_transaction)
-        # Prevent ttk.Treeview's default class <Double-1> binding from interfering on Windows/Linux.
         return "break"
 
     def edit_selected_amount_inline(self) -> None:
@@ -3644,7 +4285,7 @@ class FinanceApp(tk.Tk):
         HelpDialog(self)
 
     def show_about(self) -> None:
-        """Display the About dialog with version, copyright, and smaller database info."""
+        """Display the About dialog with app icon, version, copyright, and database info."""
         db_path, db_size_bytes = self.db.get_database_info()
 
         about_win = tk.Toplevel(self)
@@ -3656,11 +4297,24 @@ class FinanceApp(tk.Tk):
         frame = ttk.Frame(about_win, padding=16)
         frame.pack(fill=tk.BOTH, expand=True)
 
+        header = ttk.Frame(frame)
+        header.pack(fill=tk.X, pady=(0, 12))
+
+        if os.path.exists(icon_path):
+            try:
+                about_icon = tk.PhotoImage(file=icon_path)
+                about_win._about_icon = about_icon  # type: ignore[attr-defined]
+                ttk.Label(header, image=about_icon).pack(
+                    side=tk.LEFT, padx=(0, 14), anchor=tk.N
+                )
+            except tk.TclError:
+                pass
+
         ttk.Label(
-            frame,
+            header,
             text=f"Income & Expenditure Tracker\nVersion {APP_VERSION}\n\nCopyright © {COPYRIGHT_YEAR} Kira Herdman",
             justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(0, 12))
+        ).pack(side=tk.LEFT, anchor=tk.W)
 
         ttk.Label(
             frame,
