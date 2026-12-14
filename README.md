@@ -14,3 +14,5 @@ This is a simple budget planner that is made in Python and uses an SQL-Lite back
 - Export and Import CSV Files.
 
 I programmed this as wanted to learn Python and this is only my second program that is programmed in that language.
+
+This program is under the GPL Licence.
