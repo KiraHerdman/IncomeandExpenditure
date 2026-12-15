@@ -2999,6 +2999,9 @@ class HelpDialog(tk.Toplevel):
 - Export View Report to PDF (Ctrl+Shift+P): Save a formatted multi-page PDF report of the active view summary and transactions.
 - Print View Report (Ctrl+P): Print a formatted summary and transaction listing for the active view.
 - Import / Export CSV (Ctrl+I / Ctrl+E): Import or export transactions using the active currency's date format.
+
+7. LICENCE
+- This program us protected by the GPL V3 licence.
 """
 
     def __init__(self, parent: tk.Tk):
