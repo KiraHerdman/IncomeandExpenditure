@@ -3002,7 +3002,7 @@ class HelpDialog(tk.Toplevel):
 - Import / Export CSV (Ctrl+I / Ctrl+E): Import or export transactions using the active currency's date format.
 
 7. LICENCE
-- This program us protected by the GPL V3 licence.
+- This program is protected by the GPL V3 licence.
 """
 
     def __init__(self, parent: tk.Tk):
