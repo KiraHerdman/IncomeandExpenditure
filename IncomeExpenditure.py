@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Income & Expenditure Tracker desktop application using Tkinter and SQLite."""
+""" (c) Kira Herdman, licenced under the GPL V3 """
 
 import csv
 import io
