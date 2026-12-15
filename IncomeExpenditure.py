@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Income & Expenditure Tracker desktop application using Tkinter and SQLite."""
+
 import csv
 import io
 import math
@@ -21,6 +23,9 @@ icon_path = "/home/kira/packaging/icon.png"
 
 # Maximum character length permitted for transaction descriptions.
 MAX_DESC_LEN = 200
+
+# Compact font used for error/warning/info dialog message text.
+ERROR_DIALOG_FONT = ("TkDefaultFont", 9)
 
 DEFAULT_CATEGORIES: list[str] = [
     "General",
@@ -54,6 +59,20 @@ DEFAULT_DATE_FMT = CURRENCY_DATE_FORMATS[DEFAULT_CURRENCY][0]
 
 # Supported view modes (persisted in preferences).
 VIEW_MODES: tuple[str, ...] = ("Monthly", "Yearly", "All")
+
+
+def apply_compact_dialog_fonts(widget: tk.Misc) -> None:
+    """Apply a smaller font to Tk dialog/message widgets for cleaner visual balance."""
+    # Tk message dialogs use Message / Dialog child widgets on platforms where Tk renders them.
+    for pattern in (
+        "*Dialog*msg.font",
+        "*Dialog*Message.font",
+        "*Message.font",
+    ):
+        try:
+            widget.option_add(pattern, ERROR_DIALOG_FONT)
+        except tk.TclError:
+            pass
 
 
 def get_data_db_path(filename: str = "finance_tracker.db") -> str:
@@ -127,6 +146,7 @@ def format_currency(
 def _strip_currency_symbols(raw_text: str) -> str:
     """Strip whitespace, commas, and known currency prefixes from an amount string."""
     cleaned = raw_text.strip().replace(",", "")
+    # Sort symbols longest-first so multi-character symbols like "A$" are matched before "$".
     for symbol in sorted(CURRENCIES.values(), key=len, reverse=True):
         cleaned = cleaned.replace(symbol, "")
     return cleaned.strip()
@@ -190,6 +210,7 @@ def _write_pdf_objects(objects: dict[int, bytes], out_handle) -> None:
     offsets: dict[int, int] = {}
     current_offset = sum(len(c) for c in pdf_chunks)
 
+    # Track exact byte offsets for each object so the cross-reference (xref) table is valid.
     for obj_id in range(1, max_obj_id + 1):
         offsets[obj_id] = current_offset
         header = f"{obj_id} 0 obj\n".encode("ascii")
@@ -297,6 +318,7 @@ def write_chart_to_pdf(
     page_h = 792.0
     cmds: list[str] = []
 
+    # PDF coordinate origin (0, 0) is bottom-left, so y_top helpers convert top-down coordinates.
     def draw_text(
         x: float,
         y_top: float,
@@ -612,6 +634,7 @@ def send_file_to_printer(parent: tk.Misc, file_path: str, title: str) -> bool:
             )
             return True
 
+        # On Linux/Unix systems, try CUPS ('lp') first, then BSD ('lpr').
         for cmd in (["lp", file_path], ["lpr", file_path]):
             try:
                 subprocess.run(cmd, check=True)
@@ -657,6 +680,7 @@ def print_text_report(parent: tk.Misc, title: str, content: str) -> None:
         if send_file_to_printer(parent, temp_path, title):
             return
 
+        # Offer a file-save fallback when direct printing is unavailable.
         save_path = filedialog.asksaveasfilename(
             parent=parent,
             title=f"Save Printable Report — {title}",
@@ -814,6 +838,7 @@ class FinanceDatabase:
         if conflict_row is not None:
             raise ValueError(f"Category '{conflict_row[1]}' already exists.")
 
+        # Keep existing transactions aligned with the renamed category.
         with self.conn:
             self.conn.execute(
                 "UPDATE categories SET name = ? WHERE id = ?",
@@ -884,6 +909,7 @@ class FinanceDatabase:
         self.conn.commit()
         abs_path = os.path.abspath(self.db_name)
         total_bytes = 0
+        # Include WAL/journal sidecar files if present so reported size reflects disk usage.
         for candidate in (abs_path, f"{abs_path}-wal", f"{abs_path}-journal"):
             try:
                 if os.path.exists(candidate):
@@ -932,6 +958,7 @@ class FinanceDatabase:
 
     def restore_from(self, source_path: str) -> None:
         """Replace the active database file with a verified SQLite backup from source_path."""
+        # Verify the candidate file is a valid SQLite DB with a transactions table before replacing.
         verify_conn = sqlite3.connect(source_path)
         try:
             cursor = verify_conn.execute(
@@ -1250,8 +1277,10 @@ class _BaseModalDialog(tk.Toplevel):
         self.title(title)
         self.resizable(False, False)
         self.transient(parent)
+        apply_compact_dialog_fonts(self)
         self.bind("<Escape>", lambda _e: self._on_cancel())
 
+        # Grabbing focus before the window is visible can raise TclError on some window managers.
         try:
             if parent.winfo_viewable():
                 self.wait_visibility()
@@ -2013,6 +2042,7 @@ class MonthlySummaryDialog(tk.Toplevel):
         self.geometry("680x440")
         self.minsize(540, 300)
         self.transient(parent)
+        apply_compact_dialog_fonts(self)
 
         self._raw_rows: dict[str, tuple[float, float, float]] = {}
         self._sort_col: str | None = None
@@ -2113,6 +2143,7 @@ class MonthlySummaryDialog(tk.Toplevel):
                 values=vals,
                 tags=tags,
             )
+        # Re-anchor the Totals row to the bottom after sorting or reloading rows.
         self.tree.move(self.TOTAL_ROW_ID, "", tk.END)
 
     def _build_report_lines(self) -> list[str]:
@@ -2334,6 +2365,7 @@ class CategoryChartDialog(tk.Toplevel):
         self.geometry("740x470")
         self.minsize(560, 340)
         self.transient(parent)
+        apply_compact_dialog_fonts(self)
 
         self.chart_style_var = tk.StringVar(value="Bar")
         self._hitboxes: list[tuple[str, float, float, float, float, str]] = []
@@ -2408,6 +2440,7 @@ class CategoryChartDialog(tk.Toplevel):
             f"| Total: {self._fmt(total_sum)} | Generated: {datetime.now().strftime(stamp_fmt)}"
         )
 
+        # Prefer rasterizing the live canvas via PostScript + Pillow when installed; fall back to vector PDF.
         try:
             from PIL import Image  # type: ignore
 
@@ -2616,6 +2649,7 @@ class CategoryChartDialog(tk.Toplevel):
 
     def _hit_test(self, x: float, y: float) -> str | None:
         """Return tooltip text for whichever chart element lies under (x, y)."""
+        # Iterate in reverse so foreground hitboxes (points/slices) take priority over legends.
         for shape, a, b, c, d, text in reversed(self._hitboxes):
             if shape == "rect":
                 if a <= x <= c and b <= y <= d:
@@ -2973,6 +3007,7 @@ class HelpDialog(tk.Toplevel):
         self.geometry("700x520")
         self.minsize(520, 360)
         self.transient(parent)
+        apply_compact_dialog_fonts(self)
 
         frame = ttk.Frame(self, padding=12)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -3005,9 +3040,9 @@ class HelpDialog(tk.Toplevel):
 class FinanceApp(tk.Tk):
     """Main Tkinter application window with menu bar, summary, table, and status bar."""
 
-    COLUMNS = ("id", "date", "type", "category", "amount", "description")
+    # ID is omitted from visible grid columns; each Treeview row's iid stores str(tx_id).
+    COLUMNS = ("date", "type", "category", "amount", "description")
     COLUMN_LABELS = {
-        "id": "ID",
         "date": "Date",
         "type": "Type",
         "category": "Category",
@@ -3019,6 +3054,7 @@ class FinanceApp(tk.Tk):
 
     def __init__(self, db: FinanceDatabase):
         super().__init__()
+        apply_compact_dialog_fonts(self)
         if os.path.exists(icon_path):
             try:
                 self.iconphoto(True, tk.PhotoImage(file=icon_path))
@@ -3028,10 +3064,11 @@ class FinanceApp(tk.Tk):
         self.db = db
         self.reference_dt = datetime.now()
         self.title(f"Income & Expenditure Tracker v{APP_VERSION}")
-        self.geometry("1180x620")
-        self.minsize(920, 460)
+        self.geometry("1125x620")
+        self.minsize(880, 460)
 
         self._inline_editor: ttk.Entry | None = None
+        # Map database transaction ID -> raw float amount so sorting/editing doesn't re-parse strings.
         self._raw_amounts: dict[int, float] = {}
         self._chart_dialog: CategoryChartDialog | None = None
         self._monthly_dialog: MonthlySummaryDialog | None = None
@@ -3256,8 +3293,9 @@ class FinanceApp(tk.Tk):
         selected = self.tree.selection()
         if selected:
             vals = self.tree.item(selected[0], "values")
-            if len(vals) > 3 and str(vals[3]).strip():
-                return str(vals[3]).strip()
+            # Visible columns are (date, type, category, amount, description), so category is index 2.
+            if len(vals) > 2 and str(vals[2]).strip():
+                return str(vals[2]).strip()
 
         cats = self.db.fetch_categories()
         return cats[0] if cats else None
@@ -3386,6 +3424,7 @@ class FinanceApp(tk.Tk):
         old_fmt = self._date_fmt
         new_fmt, new_label = get_date_format_for_currency(new_currency)
 
+        # Rewrite stored dates and active date filters so they match the new currency's format.
         if old_fmt != new_fmt:
             self.db.rewrite_dates_format(old_fmt, new_fmt)
             self.start_date_var.set(
@@ -3503,6 +3542,7 @@ class FinanceApp(tk.Tk):
 
     def _bind_shortcuts(self) -> None:
         """Bind keyboard shortcuts across the application."""
+        # Bind both uppercase and lowercase letter variants so CapsLock/Shift states behave predictably.
         self.bind_all("<Control-i>", lambda _e: (self.import_csv(), "break"))
         self.bind_all("<Control-I>", lambda _e: (self.import_csv(), "break"))
         self.bind_all("<Control-e>", lambda _e: (self.export_csv(), "break"))
@@ -3616,12 +3656,12 @@ class FinanceApp(tk.Tk):
                 command=lambda c=col: self._sort_by_column(c),
             )
 
-        self.tree.column("id", width=55, anchor=tk.CENTER)
+        # Configure column widths and alignments (ID is omitted from the grid).
         self.tree.column("date", width=115, anchor=tk.CENTER)
         self.tree.column("type", width=110, anchor=tk.CENTER)
         self.tree.column("category", width=155, anchor=tk.W)
         self.tree.column("amount", width=125, anchor=tk.E)
-        self.tree.column("description", width=560, anchor=tk.W)
+        self.tree.column("description", width=590, anchor=tk.W)
 
         self.tree.bind("<Double-Button-1>", self._on_tree_double_click)
         self.tree.bind("<Return>", self._on_tree_return)
@@ -3661,19 +3701,17 @@ class FinanceApp(tk.Tk):
             self._sort_desc = not self._sort_desc
         else:
             self._sort_col = col
-            self._sort_desc = col in ("id", "date", "amount")
+            self._sort_desc = col in ("date", "amount")
 
         self._update_column_headings()
 
         item_ids = list(self.tree.get_children(""))
 
         def sort_key(item_id: str):
+            tx_id = int(item_id)
             vals = self.tree.item(item_id, "values")
-            tx_id = int(vals[0])
-            if col == "id":
-                return tx_id
             if col == "date":
-                return parse_display_date(str(vals[1]), date_fmt=self._date_fmt)
+                return parse_display_date(str(vals[0]), date_fmt=self._date_fmt)
             if col == "amount":
                 return self._raw_amounts.get(tx_id, 0.0)
             col_idx = self.COLUMNS.index(col)
@@ -3749,6 +3787,7 @@ class FinanceApp(tk.Tk):
             self.end_date_var.set(end_date)
             self.search_var.set(search_query)
 
+            # Revert filter state if validation fails so invalid dates do not stick.
             if self._get_validated_date_filters() is None:
                 self.filter_var.set(prev_type)
                 self.category_filter_var.set(prev_cat)
@@ -3842,6 +3881,7 @@ class FinanceApp(tk.Tk):
             except ValueError:
                 col_name = ""
 
+        # Defer opening modal/entry widgets until after the double-click event finishes.
         if col_name == "amount":
             self.after_idle(lambda: self._start_inline_amount_edit(row_id, col_id))
         else:
@@ -3857,7 +3897,8 @@ class FinanceApp(tk.Tk):
                 "No Selection", "Please select a transaction first."
             )
             return
-        self._start_inline_amount_edit(selected[0], "#5")
+        # Column #4 corresponds to 'amount' in (date, type, category, amount, description).
+        self._start_inline_amount_edit(selected[0], "#4")
 
     def _start_inline_amount_edit(self, row_id: str, col_id: str) -> None:
         """Place an Entry widget over the target Amount cell to edit and save inline."""
@@ -3866,8 +3907,7 @@ class FinanceApp(tk.Tk):
             return
 
         x, y, width, height = bbox
-        values = self.tree.item(row_id, "values")
-        tx_id = int(values[0])
+        tx_id = int(row_id)
         current_amount = self._raw_amounts.get(tx_id, 0.0)
 
         editor = ttk.Entry(self.tree, justify=tk.RIGHT)
@@ -3933,13 +3973,13 @@ class FinanceApp(tk.Tk):
 
         row_id = selected[0]
         values = self.tree.item(row_id, "values")
-        tx_id = int(values[0])
+        tx_id = int(row_id)
         initial_data = (
+            str(values[0]),
             str(values[1]),
             str(values[2]),
-            str(values[3]),
             self._raw_amounts.get(tx_id, 0.0),
-            str(values[5]),
+            str(values[4]),
         )
 
         dialog = TransactionDialog(
@@ -3968,8 +4008,7 @@ class FinanceApp(tk.Tk):
             )
             return
 
-        item_values = self.tree.item(selected[0], "values")
-        tx_id = int(item_values[0])
+        tx_id = int(selected[0])
         if messagebox.askyesno("Confirm Delete", f"Delete transaction #{tx_id}?"):
             self.db.delete_transaction(tx_id)
             self.refresh_data()
@@ -4028,6 +4067,7 @@ class FinanceApp(tk.Tk):
         ]
         for tx_id, date_str, tx_type, category, amount, description in rows:
             desc = str(description or "")[:MAX_DESC_LEN]
+            # Wrap long descriptions onto continuation lines aligned under the Description column.
             desc_chunks = [desc[i : i + 36] for i in range(0, max(1, len(desc)), 36)]
             amt_disp = self._format_amount(float(amount))
             lines.append(
@@ -4122,6 +4162,7 @@ class FinanceApp(tk.Tk):
         skipped_count = 0
 
         try:
+            # utf-8-sig strips any UTF-8 BOM exported by spreadsheet tools like Excel.
             with open(file_path, mode="r", newline="", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f)
                 if not reader.fieldnames:
@@ -4224,12 +4265,13 @@ class FinanceApp(tk.Tk):
         )
         for tx_id, date_str, tx_type, category, amount, description in rows:
             numeric_amount = float(amount)
-            self._raw_amounts[int(tx_id)] = numeric_amount
+            tx_id_int = int(tx_id)
+            self._raw_amounts[tx_id_int] = numeric_amount
             self.tree.insert(
                 "",
                 tk.END,
+                iid=str(tx_id_int),
                 values=(
-                    tx_id,
                     date_str,
                     tx_type,
                     category,
@@ -4242,12 +4284,10 @@ class FinanceApp(tk.Tk):
             item_ids = list(self.tree.get_children(""))
 
             def sort_key(item_id: str):
+                tx_id = int(item_id)
                 vals = self.tree.item(item_id, "values")
-                tx_id = int(vals[0])
-                if self._sort_col == "id":
-                    return tx_id
                 if self._sort_col == "date":
-                    return parse_display_date(str(vals[1]), date_fmt=self._date_fmt)
+                    return parse_display_date(str(vals[0]), date_fmt=self._date_fmt)
                 if self._sort_col == "amount":
                     return self._raw_amounts.get(tx_id, 0.0)
                 col_idx = self.COLUMNS.index(self._sort_col)
@@ -4274,6 +4314,7 @@ class FinanceApp(tk.Tk):
             foreground="#c62828" if balance < 0 else self._default_balance_fg
         )
 
+        # Keep open child analytics windows synchronized with updated data and filters.
         if self._monthly_dialog is not None and self._monthly_dialog.winfo_exists():
             self._monthly_dialog.reload()
 
@@ -4292,6 +4333,7 @@ class FinanceApp(tk.Tk):
         about_win.title("About")
         about_win.resizable(False, False)
         about_win.transient(self)
+        apply_compact_dialog_fonts(about_win)
         about_win.bind("<Escape>", lambda _e: about_win.destroy())
 
         frame = ttk.Frame(about_win, padding=16)
@@ -4303,6 +4345,7 @@ class FinanceApp(tk.Tk):
         if os.path.exists(icon_path):
             try:
                 about_icon = tk.PhotoImage(file=icon_path)
+                # Hold a reference on the window so Tk does not garbage-collect the image.
                 about_win._about_icon = about_icon  # type: ignore[attr-defined]
                 ttk.Label(header, image=about_icon).pack(
                     side=tk.LEFT, padx=(0, 14), anchor=tk.N
